@@ -30,18 +30,7 @@ if str(CORE_MODULE_DIR) not in sys.path:
 from coast_core.schema.run_manifest import build_run_manifest
 
 
-REQUIRED_TRAJECTORY_COLUMNS = [
-    "vec_sun_body_x",
-    "vec_sun_body_y",
-    "vec_sun_body_z",
-    "vec_obsat_body_x",
-    "vec_obsat_body_y",
-    "vec_obsat_body_z",
-    "sa_rot_stealth_1",
-    "sa_rot_stealth_2",
-    "sa_rot_stealth_3",
-    "time_elapsed_min",
-]
+VALID_RENDER_MODES = ("baseline", "stealth", "both")
 
 DEFAULT_RENDER_SETTINGS = {
     "camera": {
@@ -170,7 +159,7 @@ def load_json_config(config_path: str | Path | None) -> dict:
 
 def apply_config_defaults(args):
     config = load_json_config(args.config)
-    for key in ("sat_model", "frame_step", "workers", "clean"):
+    for key in ("sat_model", "frame_step", "workers", "clean", "mode"):
         value = config.get(key)
         if value is not None and getattr(args, key) == parser_defaults()[key]:
             setattr(args, key, value)
@@ -183,6 +172,7 @@ def parser_defaults() -> dict:
         "frame_step": 10,
         "workers": None,
         "clean": False,
+        "mode": "stealth",
     }
 
 
@@ -261,7 +251,7 @@ def render_worker(args):
     from coast_imaging_sim.rendering.renderables import RenderableObject, RenderableScene
     from coast_imaging_sim.rendering.renderer import Renderer
 
-    worker_id, frame_indices, traj_data, subdir_dict, sat_model, render_settings = args
+    worker_id, frame_indices, traj_data, subdir_dict, sat_model, render_settings, skip_diagnostics = args
     if frame_indices:
         print(f"[Worker {worker_id}] frames {frame_indices[0]}-{frame_indices[-1]}")
 
@@ -352,13 +342,14 @@ def render_worker(args):
             rad_raw = rad_raw.reshape(side, side)
         np.save(Path(subdir_dict["raw_radiance"]) / f"frame_{idx:04d}.npy", rad_raw.astype(np.float32))
 
-        rad_vis = rad_raw / (rad_raw.max() if rad_raw.max() > 0 else 1.0)
-        rad_vis = np.power(np.clip(rad_vis, 0, 1), 1 / 2.2)
-        plt.imsave(Path(subdir_dict["debug_linear"]) / f"frame_{idx:04d}.png", rad_vis, cmap="inferno")
+        if not skip_diagnostics:
+            rad_vis = rad_raw / (rad_raw.max() if rad_raw.max() > 0 else 1.0)
+            rad_vis = np.power(np.clip(rad_vis, 0, 1), 1 / 2.2)
+            plt.imsave(Path(subdir_dict["debug_linear"]) / f"frame_{idx:04d}.png", rad_vis, cmap="inferno")
 
-        rad_log = np.log10(rad_raw + 1.0)
-        rad_log_disp = rad_log / (rad_log.max() if rad_log.max() > 0 else 1.0)
-        plt.imsave(Path(subdir_dict["debug_log"]) / f"frame_{idx:04d}.png", rad_log_disp, cmap="inferno")
+            rad_log = np.log10(rad_raw + 1.0)
+            rad_log_disp = rad_log / (rad_log.max() if rad_log.max() > 0 else 1.0)
+            plt.imsave(Path(subdir_dict["debug_log"]) / f"frame_{idx:04d}.png", rad_log_disp, cmap="inferno")
 
         rad_core = scipy.ndimage.gaussian_filter(rad_raw, sigma=core_sigma_px)
         rad_glare = scipy.ndimage.gaussian_filter(rad_raw, sigma=glare_sigma_px)
@@ -446,138 +437,82 @@ def copy_source_planner_config(output_dir: Path, planner_run: Path | None) -> st
     return None
 
 
-def load_trajectory(csv_path: Path, frame_step: int):
-    df = pd.read_csv(csv_path)
-    missing = [column for column in REQUIRED_TRAJECTORY_COLUMNS if column not in df.columns]
-    if missing:
-        raise ValueError(f"Trajectory CSV missing columns: {missing}")
+def _vector_columns(df: pd.DataFrame, stem: str, mode: str, legacy_stem: str | None = None) -> list[str]:
+    mode_columns = [f"{stem}_{mode}_{axis}" for axis in ("x", "y", "z")]
+    if all(column in df.columns for column in mode_columns):
+        return mode_columns
+    if legacy_stem is not None:
+        legacy_columns = [f"{legacy_stem}_{axis}" for axis in ("x", "y", "z")]
+        if all(column in df.columns for column in legacy_columns):
+            return legacy_columns
+    raise ValueError(f"Trajectory CSV missing {mode} vector columns for {stem}.")
 
-    sun_traj = df[["vec_sun_body_x", "vec_sun_body_y", "vec_sun_body_z"]].values[::frame_step]
-    obsat_traj = df[["vec_obsat_body_x", "vec_obsat_body_y", "vec_obsat_body_z"]].values[::frame_step]
-    panel_rot_traj = df[["sa_rot_stealth_1", "sa_rot_stealth_2", "sa_rot_stealth_3"]].values[::frame_step]
+
+def _panel_rot_columns(df: pd.DataFrame, mode: str) -> list[str]:
+    columns = [f"sa_rot_{mode}_{idx}" for idx in (1, 2, 3)]
+    missing = [column for column in columns if column not in df.columns]
+    if missing:
+        raise ValueError(f"Trajectory CSV missing {mode} solar-array columns: {missing}")
+    return columns
+
+
+def load_trajectory(csv_path: Path, frame_step: int, mode: str):
+    df = pd.read_csv(csv_path)
+    if "time_elapsed_min" not in df.columns:
+        raise ValueError("Trajectory CSV missing column: time_elapsed_min")
+
+    sun_columns = _vector_columns(df, "vec_sun_body", mode, legacy_stem="vec_sun_body" if mode == "stealth" else None)
+    obsat_columns = _vector_columns(
+        df,
+        "vec_obsat_body",
+        mode,
+        legacy_stem="vec_obsat_body" if mode == "stealth" else None,
+    )
+    panel_columns = _panel_rot_columns(df, mode)
+    sun_traj = df[sun_columns].values[::frame_step]
+    obsat_traj = df[obsat_columns].values[::frame_step]
+    panel_rot_traj = df[panel_columns].values[::frame_step]
     original_time_min = df["time_elapsed_min"].values[::frame_step]
 
     return df, original_time_min, {"sun": sun_traj, "obsat": obsat_traj, "panel_rot": panel_rot_traj}
 
 
-def run_imaging(args):
-    imaging_config = apply_config_defaults(args)
-    render_settings = render_settings_from_config(imaging_config)
-    trajectory_csv = resolve_trajectory_csv(args)
-    output_dir = make_output_dir(args, trajectory_csv)
-    df, original_time_min, traj_data = load_trajectory(trajectory_csv, args.frame_step)
-    spacecraft_dir = resolve_spacecraft_dir(args.sat_model)
-    spacecraft_config = spacecraft_dir / "sat_config.json"
-    if not spacecraft_config.exists():
-        raise FileNotFoundError(f"Missing spacecraft config: {spacecraft_config}")
+def render_modes_from_arg(mode: str) -> list[str]:
+    mode = str(mode).strip().lower()
+    if mode == "both":
+        return ["baseline", "stealth"]
+    if mode in ("baseline", "stealth"):
+        return [mode]
+    raise ValueError(f"Unsupported render mode: {mode!r}. Expected one of {VALID_RENDER_MODES}.")
 
-    config_resolved_path = output_dir / "config_resolved.json"
-    config_resolved_path.write_text(
-        json.dumps(
-            {
-                "config": str(args.config) if args.config else None,
-                "resolved": {
-                    "trajectory_csv": str(trajectory_csv),
-                    "sat_model": args.sat_model,
-                    "frame_step": args.frame_step,
-                    "workers": args.workers,
-                    "clean": args.clean,
-                    "validate_only": args.validate_only,
-                    "render_settings": render_settings,
-                },
-                "config_values": imaging_config,
-            },
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
 
-    planner_run = source_planner_run(trajectory_csv)
-    source_planner_config = copy_source_planner_config(output_dir, planner_run)
-
-    if args.validate_only:
-        validation = {
-            "trajectory_csv": str(trajectory_csv),
-            "output_dir": str(output_dir),
-            "sat_model": args.sat_model,
-            "spacecraft_dir": str(spacecraft_dir),
-            "frame_step": args.frame_step,
-            "source_rows": int(len(df)),
-            "render_frames": int(len(traj_data["sun"])),
+def mode_subdirs(output_dir: Path, mode: str, legacy_stealth: bool = False) -> dict[str, Path]:
+    if legacy_stealth and mode == "stealth":
+        return {
+            "debug_linear": output_dir / "diagnostics_radiance_linear",
+            "debug_log": output_dir / "diagnostics_radiance_log",
+            "imaging_data": output_dir / "synthesized_payload_images",
+            "raw_radiance": output_dir / "raw_radiance_arrays",
+            "raw_adu": output_dir / "raw_adu_arrays",
         }
-        (output_dir / "validated_inputs.json").write_text(json.dumps(validation, indent=2), encoding="utf-8")
-        run_manifest = build_run_manifest(
-            run_id=output_dir.name,
-            stage="imaging",
-            output_dir=output_dir,
-            config=args.config,
-            resolved_config=config_resolved_path,
-            root=PROJECT_ROOT,
-            inputs={
-                "trajectory_csv": str(trajectory_csv),
-                "source_planner_run": str(planner_run) if planner_run else None,
-                "source_planner_config_backup": source_planner_config,
-                "spacecraft_config": str(spacecraft_config),
-            },
-            outputs={
-                "validated_inputs": "validated_inputs.json",
-            },
-            metadata={
-                "mode": "validate_only",
-                "frame_step": args.frame_step,
-                "render_frames": int(len(traj_data["sun"])),
-            },
-        )
-        (output_dir / "run_manifest.json").write_text(json.dumps(run_manifest, indent=2), encoding="utf-8")
-        print(f"[*] Imaging validation complete: {output_dir}")
-        return output_dir
-
-    subdirs = {
-        "debug_linear": output_dir / "diagnostics_radiance_linear",
-        "debug_log": output_dir / "diagnostics_radiance_log",
-        "imaging_data": output_dir / "synthesized_payload_images",
-        "raw_radiance": output_dir / "raw_radiance_arrays",
-        "raw_adu": output_dir / "raw_adu_arrays",
+    return {
+        "debug_linear": output_dir / f"{mode}_diagnostics_radiance_linear",
+        "debug_log": output_dir / f"{mode}_diagnostics_radiance_log",
+        "imaging_data": output_dir / f"{mode}_synthesized_payload_images",
+        "raw_radiance": output_dir / f"{mode}_raw_radiance_arrays",
+        "raw_adu": output_dir / f"{mode}_raw_adu_arrays",
     }
-    for path in subdirs.values():
-        if path.exists() and args.clean:
-            shutil.rmtree(path)
-        path.mkdir(parents=True, exist_ok=True)
 
-    total_frames = len(traj_data["sun"])
-    num_processes = args.workers or max(1, cpu_count() - 2)
-    num_processes = max(1, min(num_processes, total_frames))
 
-    print(f"[*] Trajectory CSV: {trajectory_csv}")
-    print(f"[*] Output dir: {output_dir}")
-    print(f"[*] Frames: {total_frames} from {len(df)} rows, frame_step={args.frame_step}")
-    print(f"[*] Workers: {num_processes}")
-
-    all_indices = list(range(total_frames))
-    chunk_size = int(np.ceil(total_frames / num_processes))
-    chunks = [all_indices[i : i + chunk_size] for i in range(0, total_frames, chunk_size)]
-    tasks = [
-        (i, chunk, traj_data, {k: str(v) for k, v in subdirs.items()}, args.sat_model, render_settings)
-        for i, chunk in enumerate(chunks)
-        if chunk
-    ]
-
-    start_time = time.time()
-    if num_processes == 1:
-        results_list = [render_worker(task) for task in tasks]
-    else:
-        with Pool(processes=num_processes) as pool:
-            results_list = pool.map(render_worker, tasks)
-    print(f"[*] Rendering complete in {time.time() - start_time:.2f} s")
-
+def metrics_records_from_worker_results(results_list, original_time_min):
     all_frames_metrics = {}
     for worker_dict in results_list:
         all_frames_metrics.update(worker_dict)
 
-    metrics_records = []
+    records = []
     for i, idx in enumerate(sorted(all_frames_metrics.keys())):
         metrics = all_frames_metrics[idx]
-        metrics_records.append(
+        records.append(
             {
                 "frame_index": idx,
                 "time_elapsed_min": original_time_min[i],
@@ -598,14 +533,172 @@ def run_imaging(args):
                 "snr": metrics.get("snr", metrics["global_snr"]),
             }
         )
+    return records
 
-    metrics_csv_path = output_dir / "stealth_metrics_timeline.csv"
-    pd.DataFrame(metrics_records).to_csv(metrics_csv_path, index=False)
-    print(f"[*] Metrics saved: {metrics_csv_path}")
 
+def run_imaging(args):
+    imaging_config = apply_config_defaults(args)
+    render_settings = render_settings_from_config(imaging_config)
+    trajectory_csv = resolve_trajectory_csv(args)
+    output_dir = make_output_dir(args, trajectory_csv)
+    modes = render_modes_from_arg(args.mode)
+    mode_data = {}
+    df = None
+    for mode in modes:
+        mode_df, original_time_min, traj_data = load_trajectory(trajectory_csv, args.frame_step, mode)
+        df = mode_df if df is None else df
+        mode_data[mode] = {
+            "original_time_min": original_time_min,
+            "traj_data": traj_data,
+        }
+    spacecraft_dir = resolve_spacecraft_dir(args.sat_model)
+    spacecraft_config = spacecraft_dir / "sat_config.json"
+    if not spacecraft_config.exists():
+        raise FileNotFoundError(f"Missing spacecraft config: {spacecraft_config}")
+
+    config_resolved_path = output_dir / "config_resolved.json"
+    config_resolved_path.write_text(
+        json.dumps(
+            {
+                "config": str(args.config) if args.config else None,
+                "resolved": {
+                    "trajectory_csv": str(trajectory_csv),
+                    "sat_model": args.sat_model,
+                    "frame_step": args.frame_step,
+                    "workers": args.workers,
+                    "clean": args.clean,
+                    "skip_diagnostics": args.skip_diagnostics,
+                    "validate_only": args.validate_only,
+                    "mode": args.mode,
+                    "render_modes": modes,
+                    "render_settings": render_settings,
+                },
+                "config_values": imaging_config,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    planner_run = source_planner_run(trajectory_csv)
+    source_planner_config = copy_source_planner_config(output_dir, planner_run)
+
+    if args.validate_only:
+        validation = {
+            "trajectory_csv": str(trajectory_csv),
+            "output_dir": str(output_dir),
+            "sat_model": args.sat_model,
+            "spacecraft_dir": str(spacecraft_dir),
+            "frame_step": args.frame_step,
+            "source_rows": int(len(df)),
+            "render_frames": {
+                mode: int(len(mode_data[mode]["traj_data"]["sun"]))
+                for mode in modes
+            },
+        }
+        (output_dir / "validated_inputs.json").write_text(json.dumps(validation, indent=2), encoding="utf-8")
+        run_manifest = build_run_manifest(
+            run_id=output_dir.name,
+            stage="imaging",
+            output_dir=output_dir,
+            config=args.config,
+            resolved_config=config_resolved_path,
+            root=PROJECT_ROOT,
+            inputs={
+                "trajectory_csv": str(trajectory_csv),
+                "source_planner_run": str(planner_run) if planner_run else None,
+                "source_planner_config_backup": source_planner_config,
+                "spacecraft_config": str(spacecraft_config),
+            },
+            outputs={
+                "validated_inputs": "validated_inputs.json",
+            },
+            metadata={
+                "mode": "validate_only",
+                "render_modes": modes,
+                "frame_step": args.frame_step,
+                "skip_diagnostics": args.skip_diagnostics,
+                "render_frames": validation["render_frames"],
+            },
+        )
+        (output_dir / "run_manifest.json").write_text(json.dumps(run_manifest, indent=2), encoding="utf-8")
+        print(f"[*] Imaging validation complete: {output_dir}")
+        return output_dir
+
+    print(f"[*] Trajectory CSV: {trajectory_csv}")
+    print(f"[*] Output dir: {output_dir}")
+    output_files = {}
     gif_duration = 0.02 if args.frame_step == 1 else 0.05 * args.frame_step
-    gif_path = output_dir / "simulated_imaging_sequence_stealth.gif"
-    create_gif_from_folder(subdirs["imaging_data"], gif_path, duration=gif_duration)
+    legacy_stealth = modes == ["stealth"]
+
+    for mode in modes:
+        traj_data = mode_data[mode]["traj_data"]
+        original_time_min = mode_data[mode]["original_time_min"]
+        subdirs = mode_subdirs(output_dir, mode, legacy_stealth=legacy_stealth)
+        active_subdirs = {
+            key: path
+            for key, path in subdirs.items()
+            if not args.skip_diagnostics or key not in ("debug_linear", "debug_log")
+        }
+        for path in active_subdirs.values():
+            if path.exists() and args.clean:
+                shutil.rmtree(path)
+            path.mkdir(parents=True, exist_ok=True)
+
+        total_frames = len(traj_data["sun"])
+        num_processes = args.workers or max(1, cpu_count() - 2)
+        num_processes = max(1, min(num_processes, total_frames))
+
+        print(f"[*] Rendering mode: {mode}")
+        print(f"[*] Frames: {total_frames} from {len(df)} rows, frame_step={args.frame_step}")
+        print(f"[*] Workers: {num_processes}")
+
+        all_indices = list(range(total_frames))
+        chunk_size = int(np.ceil(total_frames / num_processes))
+        chunks = [all_indices[i : i + chunk_size] for i in range(0, total_frames, chunk_size)]
+        tasks = [
+            (
+                i,
+                chunk,
+                traj_data,
+                {k: str(v) for k, v in subdirs.items()},
+                args.sat_model,
+                render_settings,
+                args.skip_diagnostics,
+            )
+            for i, chunk in enumerate(chunks)
+            if chunk
+        ]
+
+        start_time = time.time()
+        if num_processes == 1:
+            results_list = [render_worker(task) for task in tasks]
+        else:
+            with Pool(processes=num_processes) as pool:
+                results_list = pool.map(render_worker, tasks)
+        print(f"[*] {mode} rendering complete in {time.time() - start_time:.2f} s")
+
+        metrics_records = metrics_records_from_worker_results(results_list, original_time_min)
+        metrics_csv_path = output_dir / f"{mode}_metrics_timeline.csv"
+        pd.DataFrame(metrics_records).to_csv(metrics_csv_path, index=False)
+        print(f"[*] Metrics saved: {metrics_csv_path}")
+
+        gif_path = output_dir / f"simulated_imaging_sequence_{mode}.gif"
+        create_gif_from_folder(subdirs["imaging_data"], gif_path, duration=gif_duration)
+        output_files[mode] = {
+            "metrics": metrics_csv_path.name,
+            "gif": gif_path.name,
+            "images": f"{subdirs['imaging_data'].name}/",
+            "raw_radiance_arrays": f"{subdirs['raw_radiance'].name}/",
+            "raw_adu_arrays": f"{subdirs['raw_adu'].name}/",
+        }
+        if not args.skip_diagnostics:
+            output_files[mode].update(
+                {
+                    "diagnostics_radiance_linear": f"{subdirs['debug_linear'].name}/",
+                    "diagnostics_radiance_log": f"{subdirs['debug_log'].name}/",
+                }
+            )
 
     run_manifest = build_run_manifest(
         run_id=output_dir.name,
@@ -620,20 +713,17 @@ def run_imaging(args):
             "source_planner_config_backup": source_planner_config,
             "spacecraft_config": str(spacecraft_config),
         },
-        outputs={
-            "metrics": "stealth_metrics_timeline.csv",
-            "gif": "simulated_imaging_sequence_stealth.gif",
-            "images": "synthesized_payload_images/",
-            "diagnostics_radiance_linear": "diagnostics_radiance_linear/",
-            "diagnostics_radiance_log": "diagnostics_radiance_log/",
-            "raw_radiance_arrays": "raw_radiance_arrays/",
-            "raw_adu_arrays": "raw_adu_arrays/",
-        },
+        outputs=output_files,
         metadata={
+            "render_modes": modes,
             "frame_step": args.frame_step,
             "source_rows": int(len(df)),
-            "render_frames": int(len(traj_data["sun"])),
-            "workers": num_processes,
+            "render_frames": {
+                mode: int(len(mode_data[mode]["traj_data"]["sun"]))
+                for mode in modes
+            },
+            "workers": args.workers,
+            "skip_diagnostics": args.skip_diagnostics,
             "render_settings": render_settings,
         },
     )
@@ -652,7 +742,9 @@ def parse_args():
     parser.add_argument("--sat-model", default="GEOLite", help="Spacecraft model name under data/assets/spacecraft.")
     parser.add_argument("--frame-step", type=int, default=10, help="Use every Nth trajectory row.")
     parser.add_argument("--workers", type=int, default=None, help="Number of render workers.")
+    parser.add_argument("--mode", choices=VALID_RENDER_MODES, default="stealth", help="Render baseline, stealth, or both.")
     parser.add_argument("--clean", action="store_true", help="Clean existing output subdirectories.")
+    parser.add_argument("--skip-diagnostics", action="store_true", help="Skip linear/log radiance diagnostic PNGs.")
     parser.add_argument("--validate-only", action="store_true", help="Validate inputs without importing render dependencies.")
     return parser.parse_args()
 
